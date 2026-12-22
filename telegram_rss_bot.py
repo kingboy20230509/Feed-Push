@@ -592,6 +592,36 @@ def fetch_nodeseek_author_profile(author, path):
     return parser.profile_url, AUTHOR_LOOKUP_INTERVAL
 
 
+def blocked_authors():
+    return load_user_data().get(str(ROOT_ID), {}).get("nodeseek_blocklist", [])
+
+
+def save_blocked_authors(rules):
+    data = load_user_data()
+    data.setdefault(str(ROOT_ID), {"rss_sources": []})["nodeseek_blocklist"] = rules
+    atomic_write(USER_DATA_FILE, json.dumps(data, ensure_ascii=False, indent=4) + "\n")
+
+
+def author_blocked(author, profile=None):
+    rules = blocked_authors()
+    match = re.fullmatch(r"https://www\.nodeseek\.com/space/([0-9]+)#/discussions", profile or "")
+    return (any(rule.casefold() == ("name:" + author).casefold() for rule in rules)
+            or bool(match and "uid:" + match[1] in rules))
+
+
+def blocked_delivery(delivery):
+    if "ns_author" in delivery:
+        return author_blocked(delivery["ns_author"], delivery.get("ns_profile"))
+    # 升级前的待重试消息只有 MarkdownV2 正文。
+    footer = delivery["text"].splitlines()[-1:]
+    if not footer or not footer[0].startswith("👤 "):
+        return False
+    label = footer[0][2:]
+    link = re.fullmatch(r"\[(.*)\]\((https://www\.nodeseek\.com/space/[0-9]+#/discussions)\)", label)
+    name = re.sub(r"\\(.)", r"\1", link[1] if link else label)
+    return author_blocked(name, link[2] if link else None)
+
+
 def notification_footer(entry, source, profile_url=None):
     if urlparse(entry.link).hostname not in {"nodeseek.com", "www.nodeseek.com"}:
         return f"📱 {escape_markdown(source, version=2)}"
@@ -686,8 +716,12 @@ async def check_new_posts(context):
                         if re.search(pattern, combined_text, re.IGNORECASE | re.DOTALL):
                             print(f"Match found for pattern: {pattern}")
                             author = " ".join(entry.get("author", "").split())
-                            if (author and urlparse(entry.link).hostname in {"nodeseek.com", "www.nodeseek.com"}
-                                    and author not in author_profiles):
+                            is_ns = urlparse(entry.link).hostname in {"nodeseek.com", "www.nodeseek.com"}
+                            if is_ns and author and author_blocked(author):
+                                cached_guids.add(guid)
+                                save_cache(cached_guids)
+                                break
+                            if is_ns and author and author not in author_profiles:
                                 author_profiles[author] = await asyncio.to_thread(nodeseek_author_profile, entry)
                             message = (
                                 f"🔔 *{escaped_title}* 🔔\n\n"
@@ -699,6 +733,8 @@ async def check_new_posts(context):
                             delivery = {"chat_id": chat_id, "rss_url": rss_url,
                                         "title": raw_title, "text": message,
                                         "attempts": 0, "status": "waiting", "next_attempt_at": 0}
+                            if is_ns:
+                                delivery.update(ns_author=author, ns_profile=author_profiles.get(author))
                             deliveries[guid] = delivery
                             await deliver_post(context, guid, delivery, deliveries, cached_guids)
                             break
@@ -743,6 +779,12 @@ def save_deliveries(deliveries):
 
 
 async def deliver_post(context, guid, delivery, deliveries, cached_guids):
+    if blocked_delivery(delivery):
+        cached_guids.add(guid)
+        save_cache(cached_guids)
+        deliveries.pop(guid, None)
+        save_deliveries(deliveries)
+        return
     delivery["attempts"] += 1
     attempt = delivery["attempts"]
     delay = RETRY_DELAYS[attempt - 1] if attempt <= len(RETRY_DELAYS) else None
@@ -903,6 +945,7 @@ def home_keyboard(update, context):
     return menu_keyboard(update, context, [
         [("📚 我的订阅源", "sources:0")],
         [("➕ 添加订阅", "add_source")],
+        [("🚫 NodeSeek 作者黑名单", "blocked:0")],
         [("⚙️ 管理设置", "settings")],
         [("🔄 刷新总览", "home")],
     ], view="home")
@@ -924,6 +967,10 @@ async def render_menu(update, context, view="home", page=0, url=None):
         if view == "sources":
             items = sources
             text = "📚 我的订阅源\n请选择一个订阅源。" if sources else "还没有订阅源。"
+        elif view == "blocked":
+            items = blocked_authors()
+            text = (f"🚫 NodeSeek 作者黑名单 · {len(items)} 条\n仅对当前 Bot 生效。"
+                    "\n作者名完整匹配，忽略大小写。无法获取 UID 时，仅按作者名过滤，建议优先添加名字。")
         else:
             source = next((s for s in sources if s["url"] == url), None)
             if source is None:
@@ -935,6 +982,11 @@ async def render_menu(update, context, view="home", page=0, url=None):
         for index in range(page * size, min(len(items), (page + 1) * size)):
             if view == "sources":
                 rows.append([(f"📌 {index + 1}. {items[index]['url'][:48]}", f"source:{index}")])
+            elif view == "blocked":
+                kind, value = items[index].split(":", 1)
+                label = ("UID " if kind == "uid" else "作者 ") + value
+                text += f"\n{index + 1}. {label}"
+                rows.append([(f"解除 {index + 1}. {label[:35]}", f"unblock:{index}")])
             else:
                 text += f"\n{index + 1}. {items[index][:200]}"
                 rows.append([("🗑 删除 " + str(index + 1) + ". " + items[index][:35], f"delete_rule:{index}")])
@@ -947,12 +999,15 @@ async def render_menu(update, context, view="home", page=0, url=None):
             rows.append(pages)
         if view == "sources":
             rows.append([("➕ 添加订阅", "add_source")])
+        elif view == "blocked":
+            rows.append([("➕ 作者名", "block_name"), ("➕ 数字 UID", "block_uid")])
         else:
             rows.append([("➕ 添加关键词", "add_rules")])
             rows.append([("🗑 删除此订阅", "delete_source")])
         rows.append([("🔄 刷新", f"{view}:{page}")])
-        rows.append([("◀️ 返回", "home" if view == "sources" else "sources:0")])
+        rows.append([("◀️ 返回", "sources:0" if view == "rules" else "home")])
         markup = menu_keyboard(update, context, rows, view=view, url=url,
+                               blocked=items if view == "blocked" else None,
                                source_urls=[s["url"] for s in sources], page=page,
                                source=source if view == "rules" else None)
     if update.callback_query:
@@ -978,14 +1033,21 @@ async def menu_callback(update, context):
     try:
         if action == "home":
             await render_menu(update, context)
-        elif action in ("sources", "rules") and len(parts) == 5:
+        elif action in ("sources", "rules", "blocked") and len(parts) == 5:
             await render_menu(update, context, action, int(parts[4]), state.get("url"))
+        elif action == "unblock" and state.get("view") == "blocked":
+            index = int(parts[4])
+            rules = blocked_authors()
+            if rules == state["blocked"] and 0 <= index < len(rules):
+                rules.pop(index)
+                save_blocked_authors(rules)
+            await render_menu(update, context, "blocked", state["page"])
         elif action == "source" and len(parts) == 5:
             index = int(parts[4])
             if index < 0:
                 raise ValueError("Invalid source")
             await render_menu(update, context, "rules", url=state["source_urls"][index])
-        elif action in ("add_source", "add_rules"):
+        elif action in ("add_source", "add_rules", "block_name", "block_uid"):
             await prompt_menu_input(update, context, action, state.get("url"))
         elif action in ("delete_rule", "delete_source") and state.get("view") == "rules":
             index = int(parts[4]) if action == "delete_rule" else None
@@ -1053,6 +1115,10 @@ async def run_menu_command(update, context, handler, args):
 async def prompt_menu_input(update, context, kind, url=None):
     text = ("请发送 RSS 订阅链接，例如：https://rss.nodeseek.com/" if kind == "add_source"
             else "请发送关键词，多个规则用空格或换行分隔。\n例如：ovh netcup +pi+desktop\n+A+B 表示同时包含 A 和 B，+A-B 表示包含 A 且排除 B。")
+    if kind == "block_name":
+        text = "发送要屏蔽的 NodeSeek 作者名，每行一个。纯数字名字也可以。"
+    if kind == "block_uid":
+        text = "发送正整数 UID，每行一个。帖子缺少 UID 时无法匹配，建议同时添加作者名。"
     markup = menu_keyboard(update, context, [[("❌ 取消", "home")]],
                            view="input", pending=kind, url=url, expires=time.monotonic() + 300)
     await update.callback_query.edit_message_text(text + "\n五分钟内发送有效，或点击取消。", reply_markup=markup)
@@ -1073,7 +1139,26 @@ async def menu_text(update, context):
     if not text or len(text) > 1000:
         await update.message.reply_text("请发送 1～1000 字的内容，或发送 /cancel 取消。")
         return
-    if state["pending"] == "add_source":
+    if state["pending"] in ("block_name", "block_uid"):
+        kind = state["pending"].split("_")[1]
+        values = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+        if any(len(v) > 100 or (kind == "uid" and not re.fullmatch(r"[1-9][0-9]*", v))
+               for v in values):
+            await update.message.reply_text("未添加。每行最多 100 字，UID 请填正整数。请重新发送。")
+            return
+        rules = blocked_authors()
+        seen = {rule.casefold() for rule in rules}
+        before = len(rules)
+        for value in values:
+            rule = f"{kind}:{value}"
+            if rule.casefold() not in seen:
+                rules.append(rule)
+                seen.add(rule.casefold())
+        save_blocked_authors(rules)
+        context.user_data.pop("rss_menu", None)
+        await update.message.reply_text(f"已新增 {len(rules) - before} 条，重复项已跳过。")
+        await render_menu(update, context, "blocked", (len(rules) - 1) // 8)
+    elif state["pending"] == "add_source":
         parsed = urlparse(text)
         if len(text.split()) != 1 or parsed.scheme not in ("http", "https") or not parsed.hostname:
             await update.message.reply_text("请发送一个完整的 http:// 或 https:// RSS 链接。")

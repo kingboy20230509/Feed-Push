@@ -108,6 +108,26 @@ class AuthorFooterTests(unittest.TestCase):
 
 
 class AuthorNotificationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_block_name_before_lookup_and_uid_before_send(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        bot = load_bot({"DATA_DIR": directory, "ROOT_ID": "123"})
+        bot.save_user_data({"123": {"nodeseek_blocklist": ["name:Alice", "uid:42"],
+            "rss_sources": [{"url": "https://rss.nodeseek.com/", "regex_patterns": ["ovh"]}]}})
+        entries = [feedparser.FeedParserDict(id=str(i), title="ovh", author=name,
+                    link=f"https://{host}/post-{i}-1") for i, (name, host) in enumerate([
+                        ("alice", "www.nodeseek.com"), ("B", "www.nodeseek.com"),
+                        ("Alice", "example.com"), ("Alice2", "www.nodeseek.com")])]
+        context = SimpleNamespace(bot=SimpleNamespace(send_message=AsyncMock(
+            return_value=SimpleNamespace(message_id=1))))
+        with patch.object(bot.requests, "get"), patch.object(bot.feedparser, "parse",
+                return_value=SimpleNamespace(entries=entries)), patch.object(bot,
+                "nodeseek_author_profile", side_effect=["https://www.nodeseek.com/space/42#/discussions", None]) as lookup:
+            await bot.check_new_posts(context)
+            await bot.check_new_posts(context)
+        self.assertEqual([call.args[0].author for call in lookup.call_args_list], ["B", "Alice2"])
+        self.assertEqual(context.bot.send_message.await_count, 2)
+        self.assertEqual(bot.load_cache(), {"0", "1", "2", "3"})
+
     async def test_matched_posts_have_author_and_keep_filtering_and_deduplication(self):
         for blocked in (False, True):
             with self.subTest(blocked=blocked), tempfile.TemporaryDirectory() as directory:

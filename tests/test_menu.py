@@ -32,6 +32,24 @@ class MenuTests(unittest.IsolatedAsyncioTestCase):
         token = self.context.user_data["rss_menu"]["token"]
         return make_update(user_id, chat_id, f"ui:123:{token}:{action}")
 
+    async def test_blocklist_menu_add_validate_remove_and_preserve_sources(self):
+        self.bot.home_keyboard(make_update(), self.context)
+        await self.bot.menu_callback(self.callback("blocked:0"), self.context)
+        await self.bot.menu_callback(self.callback("block_name"), self.context)
+        update = make_update()
+        update.message.text = "Alice\nalice\n123\nA B"
+        await self.bot.menu_text(update, self.context)
+        self.assertEqual(self.bot.blocked_authors(), ["name:Alice", "name:123", "name:A B"])
+        await self.bot.menu_callback(self.callback("block_uid"), self.context)
+        update.message.text = "42\nbad"
+        await self.bot.menu_text(update, self.context)
+        self.assertEqual(len(self.bot.blocked_authors()), 3)
+        update.message.text = "42"
+        await self.bot.menu_text(update, self.context)
+        await self.bot.menu_callback(self.callback("unblock:0"), self.context)
+        self.assertEqual(self.bot.blocked_authors(), ["name:123", "name:A B", "uid:42"])
+        self.assertEqual(self.bot.load_user_data()["123"]["rss_sources"], [self.source])
+
     async def test_start_shows_menu_and_preserves_subscriptions(self):
         update = make_update()
         await self.bot.start(update, self.context)

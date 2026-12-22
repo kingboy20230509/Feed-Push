@@ -27,6 +27,18 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
     async def retry(self):
         await self.bot.retry_deliveries(self.context, self.queue, self.cache, self.sources)
 
+    async def test_pending_post_respects_new_block_after_restart(self):
+        self.delivery.update(ns_author="A_B", ns_profile=None)
+        self.queue["old"] = dict(self.delivery, text=r"👤 [A\_B](https://www.nodeseek.com/space/42#/discussions)")
+        self.queue["old"].pop("ns_author")
+        self.bot.save_deliveries(self.queue)
+        self.bot.save_user_data({"123": {"nodeseek_blocklist": ["name:A_B"]}})
+        self.queue = self.bot.load_deliveries()
+        await self.retry()
+        self.context.bot.send_message.assert_not_awaited()
+        self.assertEqual(self.bot.load_deliveries(), {})
+        self.assertEqual(self.bot.load_cache(), {"post-1", "old"})
+
     async def test_backoff_and_limit_survive_restart_and_keep_full_message(self):
         self.context.bot.send_message.side_effect = TimedOut()
         now = 1000
